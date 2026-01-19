@@ -1,0 +1,806 @@
+import React, { useEffect, useMemo, useState } from "react";
+import { Card, CardContent } from "@/components/ui/card";
+import { Button } from "@/components/ui/button";
+import { Input } from "@/components/ui/input";
+import { Label } from "@/components/ui/label";
+import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "@/components/ui/select";
+import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from "@/components/ui/table";
+import { Badge } from "@/components/ui/badge";
+import { Separator } from "@/components/ui/separator";
+import { Tabs, TabsContent, TabsList, TabsTrigger } from "@/components/ui/tabs";
+import { AlertTriangle, Download, Filter, Upload, X } from "lucide-react";
+import {
+  LineChart,
+  Line,
+  XAxis,
+  YAxis,
+  Tooltip,
+  ResponsiveContainer,
+  CartesianGrid,
+  BarChart,
+  Bar,
+  Legend,
+} from "recharts";
+import * as XLSX from "xlsx";
+
+/**
+ * Pins Ops Dashboard
+ * - Works from URL in any browser
+ * - Upload your Excel (Pin Calculator.xlsx) or a CSV export
+ * - Builds a manager dashboard: seller, location, time-of-day, daily trend
+ *
+ * Expected columns (case-insensitive; spaces/underscores ok):
+ * Date, Seller, Location, Shift Start, Shift End, Hours, Total Pins Sold, Expected Revenue,
+ * Digital Collected, Cash Counted, Cash Variance, Limited Sold
+ *
+ * Best practice: export Shift_Log sheet as CSV for cleanest parsing.
+ */
+
+const money = new Intl.NumberFormat(undefined, { style: "currency", currency: "USD" });
+
+function normKey(s) {
+  return String(s ?? "")
+    .trim()
+    .toLowerCase()
+    .replace(/\s+/g, " ")
+    .replace(/_/g, " ");
+}
+
+function toDateOnly(value) {
+  if (!value) return null;
+  const d = value instanceof Date ? value : new Date(value);
+  if (Number.isNaN(d.getTime())) return null;
+  return new Date(d.getFullYear(), d.getMonth(), d.getDate());
+}
+
+function fmtDate(d) {
+  if (!d) return "";
+  return d.toISOString().slice(0, 10);
+}
+
+function safeNum(v) {
+  if (v === null || v === undefined || v === "") return 0;
+  if (typeof v === "number") return Number.isFinite(v) ? v : 0;
+  // Try parse currency like "$1,234.50"
+  const cleaned = String(v).replace(/[^0-9.+-]/g, "");
+  const n = parseFloat(cleaned);
+  return Number.isFinite(n) ? n : 0;
+}
+
+function guessColumn(map, aliases) {
+  for (const a of aliases) {
+    const k = normKey(a);
+    if (map[k]) return map[k];
+  }
+  return null;
+}
+
+function parseRowsFromSheet(jsonRows) {
+  // Build header map from first row keys (XLSX utils json already uses headers)
+  // We normalize by keys present.
+  if (!jsonRows?.length) return [];
+  const sample = jsonRows[0];
+  const keyMap = {};
+  Object.keys(sample).forEach((k) => (keyMap[normKey(k)] = k));
+
+  const col = {
+    date: guessColumn(keyMap, ["Date", "Shift Date", "Day"]),
+    seller: guessColumn(keyMap, ["Seller", "Employee", "Rep"]),
+    location: guessColumn(keyMap, ["Location", "Primary Location", "Area"]),
+    start: guessColumn(keyMap, ["Shift Start", "Start", "Start Time"]),
+    end: guessColumn(keyMap, ["Shift End", "End", "End Time"]),
+    hours: guessColumn(keyMap, ["Hours", "Hours Worked"]),
+    pins: guessColumn(keyMap, ["Total Pins Sold", "Pins Sold", "Total Pins"]),
+    revenue: guessColumn(keyMap, ["Expected Revenue", "Revenue", "Total Revenue"]),
+    digital: guessColumn(keyMap, ["Digital Collected", "Digital", "Venmo", "Apple Pay"]),
+    cash: guessColumn(keyMap, ["Cash Counted", "Cash"]),
+    variance: guessColumn(keyMap, ["Cash Variance", "Variance"]),
+    limited: guessColumn(keyMap, ["Limited Sold", "Match Day Limited Sold", "Match Day Limited"]),
+    notes: guessColumn(keyMap, ["Notes"]) || "Notes",
+  };
+
+  return jsonRows
+    .map((r) => {
+      const d = toDateOnly(r[col.date]);
+      const start = r[col.start];
+      const end = r[col.end];
+
+      // Compute start hour if possible
+      const startDate = start instanceof Date ? start : start ? new Date(start) : null;
+      const startHour = startDate && !Number.isNaN(startDate.getTime()) ? startDate.getHours() : null;
+
+      return {
+        date: d,
+        dateKey: d ? fmtDate(d) : "",
+        seller: String(r[col.seller] ?? "").trim() || "(Unknown)",
+        location: String(r[col.location] ?? "").trim() || "(Unknown)",
+        shiftStart: startDate && !Number.isNaN(startDate.getTime()) ? startDate : null,
+        shiftEnd: end instanceof Date ? end : end ? new Date(end) : null,
+        hours: safeNum(r[col.hours]),
+        pins: safeNum(r[col.pins]),
+        revenue: safeNum(r[col.revenue]),
+        digital: safeNum(r[col.digital]),
+        cash: safeNum(r[col.cash]),
+        variance: safeNum(r[col.variance]),
+        limited: safeNum(r[col.limited]),
+        startHour,
+        notes: String(r[col.notes] ?? "").trim(),
+        raw: r,
+      };
+    })
+    .filter((r) => r.dateKey); // require valid date
+}
+
+function groupBy(arr, keyFn) {
+  const m = new Map();
+  for (const x of arr) {
+    const k = keyFn(x);
+    if (!m.has(k)) m.set(k, []);
+    m.get(k).push(x);
+  }
+  return m;
+}
+
+function sum(arr, fn) {
+  return arr.reduce((acc, x) => acc + (fn ? fn(x) : x), 0);
+}
+
+function round2(n) {
+  return Math.round((n + Number.EPSILON) * 100) / 100;
+}
+
+function downloadCSV(filename, rows) {
+  const esc = (v) => {
+    const s = String(v ?? "");
+    if (s.includes(",") || s.includes("\n") || s.includes('"')) {
+      return '"' + s.replace(/"/g, '""') + '"';
+    }
+    return s;
+  };
+  const header = Object.keys(rows[0] || {});
+  const csv = [header.join(","), ...rows.map((r) => header.map((h) => esc(r[h])).join(","))].join("\n");
+  const blob = new Blob([csv], { type: "text/csv;charset=utf-8;" });
+  const url = URL.createObjectURL(blob);
+  const a = document.createElement("a");
+  a.href = url;
+  a.download = filename;
+  a.click();
+  URL.revokeObjectURL(url);
+}
+
+function KPI({ title, value, sub }) {
+  return (
+    <Card className="rounded-2xl shadow-sm">
+      <CardContent className="p-4">
+        <div className="text-sm text-muted-foreground">{title}</div>
+        <div className="text-2xl font-semibold mt-1">{value}</div>
+        {sub ? <div className="text-xs text-muted-foreground mt-1">{sub}</div> : null}
+      </CardContent>
+    </Card>
+  );
+}
+
+export default function PinsOpsDashboardApp() {
+  const [rows, setRows] = useState([]);
+  const [fileName, setFileName] = useState("");
+  const [sheetHint, setSheetHint] = useState("Shift_Log");
+  const [error, setError] = useState("");
+
+  // Filters
+  const [startDate, setStartDate] = useState("");
+  const [endDate, setEndDate] = useState("");
+  const [seller, setSeller] = useState("all");
+  const [locContains, setLocContains] = useState("");
+
+  const sellers = useMemo(() => {
+    const s = Array.from(new Set(rows.map((r) => r.seller))).sort((a, b) => a.localeCompare(b));
+    return s;
+  }, [rows]);
+
+  const filtered = useMemo(() => {
+    const sd = startDate ? new Date(startDate + "T00:00:00") : null;
+    const ed = endDate ? new Date(endDate + "T00:00:00") : null;
+
+    return rows.filter((r) => {
+      if (sd && r.date < sd) return false;
+      if (ed && r.date > ed) return false;
+      if (seller !== "all" && r.seller !== seller) return false;
+      if (locContains && !r.location.toLowerCase().includes(locContains.toLowerCase())) return false;
+      return true;
+    });
+  }, [rows, startDate, endDate, seller, locContains]);
+
+  const kpis = useMemo(() => {
+    const revenue = sum(filtered, (r) => r.revenue);
+    const pins = sum(filtered, (r) => r.pins);
+    const hours = sum(filtered, (r) => r.hours);
+    const limited = sum(filtered, (r) => r.limited);
+    const shifts = filtered.length;
+    const revHr = hours > 0 ? revenue / hours : 0;
+    const pinsHr = hours > 0 ? pins / hours : 0;
+
+    // Best seller + location + hour (by revenue/hour)
+    const bySeller = Array.from(groupBy(filtered, (r) => r.seller).entries()).map(([k, v]) => {
+      const rev = sum(v, (x) => x.revenue);
+      const hrs = sum(v, (x) => x.hours);
+      return { seller: k, revenue: rev, hours: hrs, revHr: hrs ? rev / hrs : 0, pins: sum(v, (x) => x.pins) };
+    });
+    bySeller.sort((a, b) => b.revenue - a.revenue);
+
+    const byLoc = Array.from(groupBy(filtered, (r) => r.location).entries()).map(([k, v]) => {
+      const rev = sum(v, (x) => x.revenue);
+      const hrs = sum(v, (x) => x.hours);
+      return { location: k, revenue: rev, hours: hrs, revHr: hrs ? rev / hrs : 0, pins: sum(v, (x) => x.pins) };
+    });
+    byLoc.sort((a, b) => b.revenue - a.revenue);
+
+    const byHour = Array.from(groupBy(filtered.filter((r) => r.startHour !== null), (r) => r.startHour).entries()).map(
+      ([k, v]) => {
+        const rev = sum(v, (x) => x.revenue);
+        const hrs = sum(v, (x) => x.hours);
+        return { hour: Number(k), revenue: rev, hours: hrs, revHr: hrs ? rev / hrs : 0, shifts: v.length };
+      }
+    );
+    byHour.sort((a, b) => b.revHr - a.revHr);
+
+    return {
+      revenue,
+      pins,
+      hours,
+      limited,
+      shifts,
+      revHr,
+      pinsHr,
+      bestSeller: bySeller[0]?.seller || "—",
+      bestLocation: byLoc[0]?.location || "—",
+      bestStartHour: byHour[0]?.hour ?? null,
+    };
+  }, [filtered]);
+
+  const sellerLeaderboard = useMemo(() => {
+    const items = Array.from(groupBy(filtered, (r) => r.seller).entries()).map(([sellerName, v]) => {
+      const revenue = sum(v, (x) => x.revenue);
+      const pins = sum(v, (x) => x.pins);
+      const hours = sum(v, (x) => x.hours);
+      const limited = sum(v, (x) => x.limited);
+      const shifts = v.length;
+      const revHr = hours ? revenue / hours : 0;
+      return { seller: sellerName, shifts, revenue, pins, hours, revHr, limited };
+    });
+    items.sort((a, b) => b.revenue - a.revenue);
+    return items;
+  }, [filtered]);
+
+  const locationTable = useMemo(() => {
+    const items = Array.from(groupBy(filtered, (r) => r.location).entries()).map(([location, v]) => {
+      const revenue = sum(v, (x) => x.revenue);
+      const pins = sum(v, (x) => x.pins);
+      const hours = sum(v, (x) => x.hours);
+      const limited = sum(v, (x) => x.limited);
+      const shifts = v.length;
+      const revHr = hours ? revenue / hours : 0;
+      const avgVar = shifts ? sum(v, (x) => x.variance) / shifts : 0;
+      return { location, shifts, revenue, pins, hours, revHr, limited, avgVar: round2(avgVar) };
+    });
+    items.sort((a, b) => b.revenue - a.revenue);
+    return items;
+  }, [filtered]);
+
+  const byStartHour = useMemo(() => {
+    const items = Array.from(groupBy(filtered.filter((r) => r.startHour !== null), (r) => r.startHour).entries()).map(
+      ([hour, v]) => {
+        const revenue = sum(v, (x) => x.revenue);
+        const pins = sum(v, (x) => x.pins);
+        const hours = sum(v, (x) => x.hours);
+        const limited = sum(v, (x) => x.limited);
+        const shifts = v.length;
+        const revHr = hours ? revenue / hours : 0;
+        return { hour: Number(hour), shifts, revenue, pins, revHr, limited };
+      }
+    );
+    items.sort((a, b) => b.revHr - a.revHr);
+    return items;
+  }, [filtered]);
+
+  const dailyTrend = useMemo(() => {
+    const items = Array.from(groupBy(filtered, (r) => r.dateKey).entries()).map(([dateKey, v]) => {
+      const revenue = sum(v, (x) => x.revenue);
+      const pins = sum(v, (x) => x.pins);
+      const hours = sum(v, (x) => x.hours);
+      const limited = sum(v, (x) => x.limited);
+      const shifts = v.length;
+      const revHr = hours ? revenue / hours : 0;
+      return { date: dateKey, revenue: round2(revenue), pins: round2(pins), shifts, revHr: round2(revHr), limited: round2(limited) };
+    });
+    items.sort((a, b) => a.date.localeCompare(b.date));
+    return items;
+  }, [filtered]);
+
+  async function handleFile(file) {
+    setError("");
+    setFileName(file?.name || "");
+    try {
+      const buf = await file.arrayBuffer();
+      const wb = XLSX.read(buf, { type: "array" });
+
+      // Prefer Shift_Log sheet if it exists, else try first sheet.
+      const targetSheetName = wb.SheetNames.find((n) => n.toLowerCase() === sheetHint.toLowerCase()) || wb.SheetNames[0];
+      const ws = wb.Sheets[targetSheetName];
+      const json = XLSX.utils.sheet_to_json(ws, { defval: "" });
+
+      const parsed = parseRowsFromSheet(json);
+      if (!parsed.length) {
+        setError(
+          `No valid rows found. Tip: Make sure you're exporting / using the Shift_Log sheet, and that the Date column is filled.`
+        );
+        setRows([]);
+        return;
+      }
+      setRows(parsed);
+
+      // Set default filter range to min/max
+      const dates = parsed.map((r) => r.date).sort((a, b) => a - b);
+      if (dates.length) {
+        setStartDate(fmtDate(dates[0]));
+        setEndDate(fmtDate(dates[dates.length - 1]));
+      }
+      setSeller("all");
+      setLocContains("");
+    } catch (e) {
+      setError(`Could not parse file: ${e?.message || String(e)}`);
+      setRows([]);
+    }
+  }
+
+  function exportFilteredCSV() {
+    if (!filtered.length) return;
+    const out = filtered.map((r) => ({
+      Date: r.dateKey,
+      Seller: r.seller,
+      Location: r.location,
+      Hours: round2(r.hours),
+      "Total Pins Sold": round2(r.pins),
+      "Expected Revenue": round2(r.revenue),
+      "Digital Collected": round2(r.digital),
+      "Cash Counted": round2(r.cash),
+      "Cash Variance": round2(r.variance),
+      "Limited Sold": round2(r.limited),
+      "Start Hour": r.startHour ?? "",
+      Notes: r.notes,
+    }));
+    downloadCSV("pins_shift_log_filtered.csv", out);
+  }
+
+  const hasData = rows.length > 0;
+
+  return (
+    <div className="min-h-screen bg-background text-foreground p-4 md:p-8">
+      <div className="max-w-7xl mx-auto space-y-4">
+        <div className="flex flex-col md:flex-row md:items-end md:justify-between gap-3">
+          <div>
+            <div className="text-2xl md:text-3xl font-semibold">Pins Ops Dashboard</div>
+            <div className="text-sm text-muted-foreground mt-1">
+              Upload your workbook (recommended: <span className="font-medium">Shift_Log</span> sheet). Then analyze sellers, locations, and time windows.
+            </div>
+          </div>
+          <div className="flex flex-col sm:flex-row gap-2">
+            <Button
+              variant="outline"
+              className="rounded-2xl"
+              onClick={exportFilteredCSV}
+              disabled={!filtered.length}
+            >
+              <Download className="w-4 h-4 mr-2" /> Export filtered CSV
+            </Button>
+            <label className="inline-flex">
+              <input
+                type="file"
+                accept=".xlsx,.xls,.csv"
+                className="hidden"
+                onChange={(e) => e.target.files?.[0] && handleFile(e.target.files[0])}
+              />
+              <Button className="rounded-2xl" asChild>
+                <span>
+                  <Upload className="w-4 h-4 mr-2" /> Upload Excel
+                </span>
+              </Button>
+            </label>
+          </div>
+        </div>
+
+        <Card className="rounded-2xl shadow-sm">
+          <CardContent className="p-4 space-y-3">
+            <div className="flex flex-col md:flex-row gap-3 md:items-end md:justify-between">
+              <div className="flex flex-col sm:flex-row gap-3 flex-wrap">
+                <div className="space-y-1">
+                  <Label>Preferred Sheet Name (optional)</Label>
+                  <Input
+                    className="rounded-2xl"
+                    value={sheetHint}
+                    onChange={(e) => setSheetHint(e.target.value)}
+                    placeholder="Shift_Log"
+                  />
+                </div>
+
+                <div className="space-y-1">
+                  <Label>Start date</Label>
+                  <Input className="rounded-2xl" type="date" value={startDate} onChange={(e) => setStartDate(e.target.value)} />
+                </div>
+                <div className="space-y-1">
+                  <Label>End date</Label>
+                  <Input className="rounded-2xl" type="date" value={endDate} onChange={(e) => setEndDate(e.target.value)} />
+                </div>
+
+                <div className="space-y-1">
+                  <Label>Seller</Label>
+                  <Select value={seller} onValueChange={setSeller}>
+                    <SelectTrigger className="rounded-2xl w-[220px]">
+                      <SelectValue placeholder="All" />
+                    </SelectTrigger>
+                    <SelectContent>
+                      <SelectItem value="all">All sellers</SelectItem>
+                      {sellers.map((s) => (
+                        <SelectItem key={s} value={s}>
+                          {s}
+                        </SelectItem>
+                      ))}
+                    </SelectContent>
+                  </Select>
+                </div>
+
+                <div className="space-y-1">
+                  <Label>Location contains</Label>
+                  <div className="flex gap-2">
+                    <Input
+                      className="rounded-2xl w-[240px]"
+                      value={locContains}
+                      onChange={(e) => setLocContains(e.target.value)}
+                      placeholder="SoFi, Venice, Santa Monica…"
+                    />
+                    <Button
+                      variant="outline"
+                      className="rounded-2xl"
+                      onClick={() => setLocContains("")}
+                      disabled={!locContains}
+                    >
+                      <X className="w-4 h-4" />
+                    </Button>
+                  </div>
+                </div>
+              </div>
+
+              <div className="text-sm text-muted-foreground">
+                {fileName ? (
+                  <div>
+                    Loaded: <span className="font-medium text-foreground">{fileName}</span> · Rows: <span className="font-medium text-foreground">{rows.length}</span>
+                  </div>
+                ) : (
+                  <div>Upload your Excel to begin.</div>
+                )}
+              </div>
+            </div>
+
+            {error ? (
+              <div className="flex items-start gap-2 text-sm text-red-600">
+                <AlertTriangle className="w-4 h-4 mt-0.5" />
+                <div>{error}</div>
+              </div>
+            ) : null}
+
+            <Separator />
+
+            <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-6 gap-3">
+              <KPI title="Total revenue" value={money.format(kpis.revenue)} sub={`${kpis.shifts} shifts`} />
+              <KPI title="Total pins" value={Math.round(kpis.pins).toLocaleString()} sub={`${round2(kpis.pinsHr)} pins/hr`} />
+              <KPI title="Total hours" value={round2(kpis.hours).toLocaleString()} sub={`${money.format(kpis.revHr)} / hr`} />
+              <KPI title="Limited sold" value={Math.round(kpis.limited).toLocaleString()} sub="drives collector spend" />
+              <KPI title="Best seller" value={kpis.bestSeller} sub="by total revenue" />
+              <KPI
+                title="Best start hour"
+                value={kpis.bestStartHour === null ? "—" : `${kpis.bestStartHour}:00`}
+                sub="by revenue/hr"
+              />
+            </div>
+          </CardContent>
+        </Card>
+
+        <Tabs defaultValue="overview" className="w-full">
+          <TabsList className="rounded-2xl">
+            <TabsTrigger value="overview">Overview</TabsTrigger>
+            <TabsTrigger value="sellers">Sellers</TabsTrigger>
+            <TabsTrigger value="locations">Locations</TabsTrigger>
+            <TabsTrigger value="time">Time Windows</TabsTrigger>
+            <TabsTrigger value="raw">Raw</TabsTrigger>
+          </TabsList>
+
+          <TabsContent value="overview" className="space-y-4">
+            <div className="grid grid-cols-1 lg:grid-cols-2 gap-4">
+              <Card className="rounded-2xl shadow-sm">
+                <CardContent className="p-4">
+                  <div className="flex items-center justify-between">
+                    <div className="font-semibold">Daily revenue trend</div>
+                    <Badge variant="secondary" className="rounded-2xl">
+                      {dailyTrend.length} days
+                    </Badge>
+                  </div>
+                  <div className="h-72 mt-3">
+                    <ResponsiveContainer width="100%" height="100%">
+                      <LineChart data={dailyTrend}>
+                        <CartesianGrid strokeDasharray="3 3" />
+                        <XAxis dataKey="date" />
+                        <YAxis tickFormatter={(v) => money.format(v)} />
+                        <Tooltip formatter={(v) => money.format(v)} />
+                        <Line type="monotone" dataKey="revenue" strokeWidth={2} dot={false} />
+                      </LineChart>
+                    </ResponsiveContainer>
+                  </div>
+                </CardContent>
+              </Card>
+
+              <Card className="rounded-2xl shadow-sm">
+                <CardContent className="p-4">
+                  <div className="flex items-center justify-between">
+                    <div className="font-semibold">Revenue/hr by start hour</div>
+                    <Badge variant="secondary" className="rounded-2xl">
+                      {byStartHour.length} buckets
+                    </Badge>
+                  </div>
+                  <div className="h-72 mt-3">
+                    <ResponsiveContainer width="100%" height="100%">
+                      <BarChart data={[...byStartHour].sort((a, b) => a.hour - b.hour)}>
+                        <CartesianGrid strokeDasharray="3 3" />
+                        <XAxis dataKey="hour" tickFormatter={(h) => `${h}:00`} />
+                        <YAxis tickFormatter={(v) => money.format(v)} />
+                        <Tooltip formatter={(v) => money.format(v)} labelFormatter={(h) => `Start ${h}:00`} />
+                        <Bar dataKey="revHr" />
+                      </BarChart>
+                    </ResponsiveContainer>
+                  </div>
+                </CardContent>
+              </Card>
+            </div>
+
+            <div className="grid grid-cols-1 lg:grid-cols-2 gap-4">
+              <Card className="rounded-2xl shadow-sm">
+                <CardContent className="p-4">
+                  <div className="font-semibold">Top sellers (by revenue)</div>
+                  <div className="mt-3">
+                    <SimpleTable
+                      columns={[
+                        { key: "seller", label: "Seller" },
+                        { key: "revenue", label: "Revenue", fmt: (v) => money.format(v) },
+                        { key: "revHr", label: "$ / hr", fmt: (v) => money.format(v) },
+                        { key: "pins", label: "Pins" },
+                        { key: "shifts", label: "Shifts" },
+                        { key: "limited", label: "Limited" },
+                      ]}
+                      rows={sellerLeaderboard.slice(0, 8)}
+                    />
+                  </div>
+                </CardContent>
+              </Card>
+
+              <Card className="rounded-2xl shadow-sm">
+                <CardContent className="p-4">
+                  <div className="font-semibold">Top locations (by revenue)</div>
+                  <div className="mt-3">
+                    <SimpleTable
+                      columns={[
+                        { key: "location", label: "Location" },
+                        { key: "revenue", label: "Revenue", fmt: (v) => money.format(v) },
+                        { key: "revHr", label: "$ / hr", fmt: (v) => money.format(v) },
+                        { key: "pins", label: "Pins" },
+                        { key: "shifts", label: "Shifts" },
+                      ]}
+                      rows={locationTable.slice(0, 8)}
+                    />
+                  </div>
+                </CardContent>
+              </Card>
+            </div>
+          </TabsContent>
+
+          <TabsContent value="sellers" className="space-y-4">
+            <Card className="rounded-2xl shadow-sm">
+              <CardContent className="p-4">
+                <div className="flex items-center justify-between">
+                  <div className="font-semibold">Seller leaderboard</div>
+                  <Badge variant="secondary" className="rounded-2xl">
+                    Sorted by revenue
+                  </Badge>
+                </div>
+                <div className="mt-3">
+                  <SimpleTable
+                    columns={[
+                      { key: "seller", label: "Seller" },
+                      { key: "shifts", label: "Shifts" },
+                      { key: "hours", label: "Hours", fmt: (v) => round2(v) },
+                      { key: "revenue", label: "Revenue", fmt: (v) => money.format(v) },
+                      { key: "revHr", label: "$ / hr", fmt: (v) => money.format(v) },
+                      { key: "pins", label: "Pins" },
+                      { key: "limited", label: "Limited" },
+                    ]}
+                    rows={sellerLeaderboard}
+                  />
+                </div>
+              </CardContent>
+            </Card>
+          </TabsContent>
+
+          <TabsContent value="locations" className="space-y-4">
+            <Card className="rounded-2xl shadow-sm">
+              <CardContent className="p-4">
+                <div className="flex items-center justify-between">
+                  <div className="font-semibold">Location performance</div>
+                  <Badge variant="secondary" className="rounded-2xl">
+                    Sorted by revenue
+                  </Badge>
+                </div>
+                <div className="mt-3">
+                  <SimpleTable
+                    columns={[
+                      { key: "location", label: "Location" },
+                      { key: "shifts", label: "Shifts" },
+                      { key: "hours", label: "Hours", fmt: (v) => round2(v) },
+                      { key: "revenue", label: "Revenue", fmt: (v) => money.format(v) },
+                      { key: "revHr", label: "$ / hr", fmt: (v) => money.format(v) },
+                      { key: "pins", label: "Pins" },
+                      { key: "limited", label: "Limited" },
+                      { key: "avgVar", label: "Avg variance", fmt: (v) => money.format(v) },
+                    ]}
+                    rows={locationTable}
+                  />
+                </div>
+              </CardContent>
+            </Card>
+          </TabsContent>
+
+          <TabsContent value="time" className="space-y-4">
+            <div className="grid grid-cols-1 lg:grid-cols-2 gap-4">
+              <Card className="rounded-2xl shadow-sm">
+                <CardContent className="p-4">
+                  <div className="font-semibold">Start hour ranking (by revenue/hr)</div>
+                  <div className="mt-3">
+                    <SimpleTable
+                      columns={[
+                        { key: "hour", label: "Start hour", fmt: (v) => `${v}:00` },
+                        { key: "shifts", label: "Shifts" },
+                        { key: "revenue", label: "Revenue", fmt: (v) => money.format(v) },
+                        { key: "revHr", label: "$ / hr", fmt: (v) => money.format(v) },
+                        { key: "pins", label: "Pins" },
+                        { key: "limited", label: "Limited" },
+                      ]}
+                      rows={byStartHour}
+                    />
+                  </div>
+                </CardContent>
+              </Card>
+
+              <Card className="rounded-2xl shadow-sm">
+                <CardContent className="p-4">
+                  <div className="font-semibold">Daily trend table</div>
+                  <div className="mt-3">
+                    <SimpleTable
+                      columns={[
+                        { key: "date", label: "Date" },
+                        { key: "shifts", label: "Shifts" },
+                        { key: "revenue", label: "Revenue", fmt: (v) => money.format(v) },
+                        { key: "revHr", label: "$ / hr", fmt: (v) => money.format(v) },
+                        { key: "pins", label: "Pins" },
+                        { key: "limited", label: "Limited" },
+                      ]}
+                      rows={dailyTrend}
+                    />
+                  </div>
+                </CardContent>
+              </Card>
+            </div>
+          </TabsContent>
+
+          <TabsContent value="raw" className="space-y-4">
+            <Card className="rounded-2xl shadow-sm">
+              <CardContent className="p-4">
+                <div className="flex items-center justify-between">
+                  <div className="font-semibold">Raw shifts (filtered)</div>
+                  <Badge variant="secondary" className="rounded-2xl">
+                    {filtered.length} rows
+                  </Badge>
+                </div>
+                <div className="mt-3 overflow-auto">
+                  <Table>
+                    <TableHeader>
+                      <TableRow>
+                        <TableHead>Date</TableHead>
+                        <TableHead>Seller</TableHead>
+                        <TableHead>Location</TableHead>
+                        <TableHead className="text-right">Hours</TableHead>
+                        <TableHead className="text-right">Pins</TableHead>
+                        <TableHead className="text-right">Revenue</TableHead>
+                        <TableHead className="text-right">$ / hr</TableHead>
+                        <TableHead className="text-right">Limited</TableHead>
+                        <TableHead className="text-right">Variance</TableHead>
+                      </TableRow>
+                    </TableHeader>
+                    <TableBody>
+                      {filtered.map((r, idx) => (
+                        <TableRow key={idx}>
+                          <TableCell className="font-medium">{r.dateKey}</TableCell>
+                          <TableCell>{r.seller}</TableCell>
+                          <TableCell>{r.location}</TableCell>
+                          <TableCell className="text-right">{round2(r.hours)}</TableCell>
+                          <TableCell className="text-right">{Math.round(r.pins)}</TableCell>
+                          <TableCell className="text-right">{money.format(r.revenue)}</TableCell>
+                          <TableCell className="text-right">{money.format(r.hours ? r.revenue / r.hours : 0)}</TableCell>
+                          <TableCell className="text-right">{Math.round(r.limited)}</TableCell>
+                          <TableCell className="text-right">
+                            <span className={Math.abs(r.variance) >= 5 ? "text-red-600" : ""}>{money.format(r.variance)}</span>
+                          </TableCell>
+                        </TableRow>
+                      ))}
+                    </TableBody>
+                  </Table>
+                </div>
+              </CardContent>
+            </Card>
+          </TabsContent>
+        </Tabs>
+
+        <Card className="rounded-2xl shadow-sm">
+          <CardContent className="p-4 text-sm text-muted-foreground space-y-2">
+            <div className="flex items-center gap-2">
+              <Filter className="w-4 h-4" />
+              <div>
+                <span className="font-medium text-foreground">Best practice:</span> In your Excel workflow, keep appending every shift into <span className="font-medium text-foreground">Shift_Log</span>.
+                Export that sheet and upload here.
+              </div>
+            </div>
+            <div>
+              Want this to auto-sync from Google Sheets? Publish <span className="font-medium text-foreground">Shift_Log</span> as a CSV and we can add a “Load from URL” button.
+            </div>
+          </CardContent>
+        </Card>
+      </div>
+    </div>
+  );
+}
+
+function SimpleTable({ columns, rows }) {
+  return (
+    <div className="overflow-auto">
+      <Table>
+        <TableHeader>
+          <TableRow>
+            {columns.map((c) => (
+              <TableHead key={c.key} className={c.right ? "text-right" : ""}>
+                {c.label}
+              </TableHead>
+            ))}
+          </TableRow>
+        </TableHeader>
+        <TableBody>
+          {rows?.length ? (
+            rows.map((r, idx) => (
+              <TableRow key={idx}>
+                {columns.map((c) => {
+                  const val = r[c.key];
+                  const out = c.fmt ? c.fmt(val, r) : val;
+                  return (
+                    <TableCell key={c.key} className={typeof out === "number" ? "text-right" : ""}>
+                      {out}
+                    </TableCell>
+                  );
+                })}
+              </TableRow>
+            ))
+          ) : (
+            <TableRow>
+              <TableCell colSpan={columns.length} className="text-center text-muted-foreground">
+                No data yet. Upload a workbook to populate.
+              </TableCell>
+            </TableRow>
+          )}
+        </TableBody>
+      </Table>
+    </div>
+  );
+}
